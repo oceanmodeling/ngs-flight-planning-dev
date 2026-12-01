@@ -199,6 +199,13 @@ This repository is a scientific product and is not official communication of the
 
 # Changelog
 
+## 2026-11-30
+
+### Bug fixes
+- **Incomplete `requirements.txt`.** The code imports `pytz` (`predict.py`, `qc.py`), `pyproj` (`processing.py`) and `h5py` (needed by the fast STOFS loader), but they were not listed. They only installed because other packages happened to pull them in. They are now listed, the list is grouped with short comments, and a stray trailing space after `pvlib` is removed.
+  - Tested by installing into a new Python 3.12 environment and running the AL2401 example end to end (byte-range loading, mesh cache and datums).
+- **Out-of-date `dev_requirements.txt`.** The old list of exact versions lacked `obstore` and `virtualizarr`, so the fast loader could not run, and it pinned older `xarray` and `zarr`. It now lists the exact versions of the tested Python 3.12 environment.
+
 ## 2026-11-27
 
 ### Enhancements
