@@ -82,6 +82,31 @@ AL2401_mllw_mhw_20250101T12.gui.json      AL2401_mllw_mhw_20250101T12.mesh.bin
 ```
 The `.gui.json` and `.mesh.bin` files are for the visualization app: the first holds the lines, photo points, windows, sun and camera data, and the second (about 24 MB for AL2401) the forecast water levels on the model mesh (see "Visualization app" below).
 
+To use the baroclinic model instead of the operational one, add `-m baroclinic` (see "Forecast models" below):
+```
+python predict.py AL2401 data/AL2401.wpt 2026-12-14T06:00 -m baroclinic -o data/testing
+```
+Its output file names include `_baroclinic`, e.g. `AL2401_baroclinic_mllw_mhw_20261214T06.lines.txt`, so they don't overwrite operational results.
+
+## Forecast models
+`predict.py` and `qc.py` can use either of two STOFS-2D-Global forecasts, chosen with `-m`/`--model` (or the **STOFS model** menu in the app). Both go through the same steps: water levels for the mesh nodes in the survey area, minus local mean sea level (LMSL), then tidal datums from VDatum and the time windows.
+
+| | `operational` (default) | `baroclinic` |
+|---|---|---|
+| Model | Operational STOFS-2D-Global (barotropic) | Baroclinic STOFS-2D-Global shadow run (Notre Dame) |
+| Files | `s3://noaa-gestofs-pds/stofs_2d_glo.YYYYMMDD/stofs_2d_glo.tHHz.fields.cwl.nc` | `s3://noaa-nos-stofs2d-pds/STOFS-2D-Glo-shadow-UND/stofs_2d_glo_und.YYYYMMDD/tHHz/Forecast/fort.63.nc` (from 2026-12-14) |
+| Format | NetCDF-4 (HDF5), float32 | NetCDF-3 (64-bit offset), float64 |
+| Mesh | 12,785,004 nodes | 13,432,516 nodes (a different mesh) |
+| Cycles | 00, 06, 12 and 18Z | 00 and 06Z so far |
+| Forecast times | hourly, from the cycle time | hourly, from 1 hour after the cycle time, for 7 days |
+| LMSL file | `noaa-nos-stofs2d-pds/_archive/msl_2017-2019_avg/GSTOFSv5.6.5_msl_2017-2019_avg_20241619.nc`, same mesh | `noaa-nos-stofs2d-pds/STOFS-2D-Glo-shadow-UND/mean_sea_level.nc`, on the operational mesh |
+
+Notes on the baroclinic model:
+- **Loading.** NetCDF-3 is never compressed, so water levels are always read with byte ranges, using the positions given in the file's header (`mesh_handling._NC3Source`). The mesh cache, mesh view and triangles work the same as for the operational model, with their own cache entry.
+- **LMSL.** The LMSL file is on the operational mesh, so each baroclinic node takes the LMSL of the operational node at the same position. 94% of baroclinic nodes sit exactly on an operational node (all of them around AL2401). Where the mesh was refined, the nearest operational node within 1 km is used; nodes with none that close get no LMSL and are left out, like dry nodes. The log reports how the nodes in each survey area were matched. In this file, dry nodes are marked `-99999` and are treated as missing.
+- **QC.** With `-m baroclinic`, `qc.py` uses the latest baroclinic cycle on S3 whose forecast starts at or before the first image, since baroclinic cycles are not every 6 hours and start an hour after the cycle time.
+- **Differences from the operational model.** For AL2401 (2026-12-14 06Z), baroclinic water levels relative to LMSL averaged 0.20 m lower than operational at the photo points (standard deviation 0.19 m), so there were fewer MHW and more MLLW windows. This difference comes from the forecasts themselves: before LMSL is subtracted, the baroclinic levels are about 0.32 m lower, and its LMSL file reduces the gap by 0.12 m. Compare the two models before relying on baroclinic windows.
+
 ## QC
 Run the script `qc.py`, with two required command line arguments:
 ```
@@ -138,7 +163,7 @@ The app uses only the Python standard library; there is nothing extra to install
 
 ## Running a calculation (New run tab)
 1. **Flight lines:** pick a file from `data/` (any `.wpt`, `.txt` or `.csv` flight-lines file with the `LINE`, `LAT1`, `LON1`, `LAT2`, `LON2` and `PHOTOS` columns), or upload one, or drop it on the page. Its lines are drawn on the map straight away. Click a line to see every column of its row.
-2. **STOFS forecast:** the runs from the last four days that are on NOAA's archive; the latest is selected. (For older forecasts, run `predict.py` directly.)
+2. **STOFS model and forecast:** the operational (barotropic) or baroclinic model (see "Forecast models"), and its runs from the last four days that are on NOAA's archive; the latest is selected. (For older forecasts, run `predict.py` directly.) Baroclinic runs are labelled "baroclinic" in the results and the list of past runs.
 3. **Datums**, **minimum sun elevation**, and under **More options** the photo points checked per line and the time zone for the results.
 4. Press **Run**. The steps tick off as it works, usually one to two minutes, with a Cancel button and the log. When it finishes, the results open.
 
@@ -179,6 +204,7 @@ Inside the app, **Open file…** does the same for a `.gui.json` file (without t
 | File | What it is |
 |---|---|
 | `app.py` | The local web server: run form, runs, forecast list, flight-line files |
+| `models.py` | The STOFS forecast models: S3 locations, file formats and LMSL files (used by `mesh_handling.py` and `app.py`) |
 | `viewer/index.html`, `viewer/style.css` | The page |
 | `viewer/app.js` | Map, panels, plans display, mesh view controls |
 | `viewer/planner.js` | Flight planner |
@@ -198,6 +224,19 @@ Inside the app, **Open file…** does the same for a `.gui.json` file (without t
 This repository is a scientific product and is not official communication of the National Oceanic and Atmospheric Administration, or the United States Department of Commerce. All NOAA GitHub project code is provided on an "as is" basis and the user assumes responsibility for its use. Any claims against the Department of Commerce or Department of Commerce bureaus stemming from the use of this GitHub project will be governed by all applicable Federal law. Any reference to specific commercial products, processes, or services by service mark, trademark, manufacturer, or otherwise, does not constitute or imply their endorsement, recommendation or favoring by the Department of Commerce. The Department of Commerce seal and logo, or the seal and logo of a DOC bureau, shall not be used in any manner to imply endorsement of any commercial product or activity by DOC or the United States Government.
 
 # Changelog
+
+## 2026-12-14
+
+### Enhancements
+- **Baroclinic STOFS-2D-Global forecasts.** `predict.py` and `qc.py` take `-m baroclinic` (default `operational`) to use the baroclinic STOFS-2D-Global shadow run (Notre Dame), available from 2026-12-14 on a different 13.4 million node mesh. The workflow is unchanged. See "Forecast models".
+  - The baroclinic files are NetCDF-3, which VirtualiZarr cannot read. A small NetCDF-3 header reader (`mesh_handling._NC3Source`) gives the byte position of every value, so only the survey area's water levels are downloaded (about 94 MB for AL2401: float64, 168 hours), as for the operational model.
+  - Forecast files are described through one interface (`_HDFSource`, `_NC3Source`), so the byte-range reader, mesh cache, fingerprint and mesh triangles are shared by both models.
+  - LMSL from `STOFS-2D-Glo-shadow-UND/mean_sea_level.nc`, which is on the operational mesh, is matched to the baroclinic nodes by position (`_get_lmsl_for_nodes(..., match='nearest')`): exact for 94% of nodes and all of AL2401, otherwise the nearest node within 1 km. The matched field is cached with the mesh. This file marks dry nodes with a global `_FillValue` of -99999, which is now treated as missing.
+  - Baroclinic output file names include `_baroclinic`. The viewer's `.gui.json` and `.mesh.bin` files record the model.
+  - With the baroclinic model, `qc.py` picks the latest cycle on S3 that covers the first image (`mesh_handling.latest_cycle_covering`).
+  - Model locations and LMSL files are defined in one place, the new `models.py`, which `app.py` also reads. The operational model's cache entries stay valid.
+  - Tested on AL2401 with the 2026-12-14 06Z cycle: values read with byte ranges match direct reads of the file, the first run (which caches the new mesh) took 4 minutes, and all outputs were written. Baroclinic water levels were 0.20 m lower than operational on average (see "Forecast models").
+- **App:** a **STOFS model** menu on the run form. The forecast list follows the chosen model, and baroclinic runs are labelled in the results and the list of past runs.
 
 ## 2026-11-30
 

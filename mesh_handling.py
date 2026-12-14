@@ -4,6 +4,7 @@ Functions
 ---------
 get_box
 load_forecast_ds
+forecast_location
 zeta_byte_range_layout
 mesh_fingerprint
 get_nearest_inds_dists
@@ -23,12 +24,14 @@ import xarray
 import pandas
 import numpy
 import scipy
+import scipy.spatial
 import s3fs
 import xarray_subset_grid
 import math
 import os
 import json
 import hashlib
+import struct
 import pathlib
 import asyncio
 import concurrent.futures
@@ -67,20 +70,69 @@ def get_box(geometries: gpd.GeoDataFrame,
     return bbox
 
 
-STOFS_BUCKET = 'noaa-gestofs-pds'
-LMSL_PATH = 'noaa-nos-stofs2d-pds/_archive/msl_2017-2019_avg/GSTOFSv5.6.5_msl_2017-2019_avg_20241619.nc'
+# Model definitions (buckets, file paths, LMSL files) live in models.py.
+from models import (STOFS_BUCKET, LMSL_PATH, STOFS_MODELS,  # noqa: E402
+                    LMSL_NEAREST_MAX_DIST_M, forecast_location)
+
+
+def forecast_exists(init_datetime: datetime.datetime, model: str = 'operational') -> bool:
+    """Whether the forecast file for a model and cycle is on S3."""
+    bucket, key = forecast_location(init_datetime, model)
+    try:
+        obstore.head(_s3_store(bucket), key)
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def latest_cycle_covering(time, model: str = 'operational',
+                          max_days: float = 7.5) -> datetime.datetime | None:
+    """Latest forecast cycle on S3 whose forecast starts at or before `time`.
+
+    Looks back over 6-hourly cycles for up to max_days. Returns None if
+    none is found. `time` may be timezone-aware (converted to UTC).
+    """
+    t = pandas.Timestamp(time)
+    if t.tzinfo is not None:
+        t = t.tz_convert('UTC').tz_localize(None)
+    first = datetime.timedelta(hours=STOFS_MODELS[model].get('first_hour', 0))
+    latest = (t - first).floor('6h').to_pydatetime()
+    for i in range(int(max_days * 4) + 1):
+        cycle = latest - datetime.timedelta(hours=6 * i)
+        if forecast_exists(cycle, model):
+            return cycle
+    return None
+
+
+def _s3_store(bucket: str) -> S3Store:
+    return S3Store(
+        bucket=bucket,
+        region="us-east-1",
+        skip_signature=True,
+        client_options={"timeout": "300s", "connect_timeout": "60s"},
+        retry_config={"max_attempts": 5}
+    )
 
 
 def load_forecast_ds(init_datetime: datetime.datetime,
                      bbox: shapely.box,
                      convert_to_local_msl: bool = True,
                      allow_byte_ranges: bool = True,
-                     mesh_cache: bool | str | pathlib.Path = True) -> xarray.Dataset:
+                     mesh_cache: bool | str | pathlib.Path = True,
+                     model: str = 'operational') -> xarray.Dataset:
     """Load STOFS-2D-Global forecast water levels for a lat-lon box.
 
-    Hardcoded to return a single STOFS-2D-Global forecast run.
+    Returns a single forecast run of the chosen model (see STOFS_MODELS):
 
-    Two loading methods are available:
+    * 'operational' (default): the operational, barotropic STOFS-2D-Global
+      (NetCDF-4 files in noaa-gestofs-pds).
+    * 'baroclinic': the baroclinic STOFS-2D-Global shadow run by Notre
+      Dame (NetCDF-3 files in noaa-nos-stofs2d-pds, on a different,
+      13.4 million node mesh). Always uses byte-range loading (NetCDF-3
+      is never compressed). Its LMSL file is on the operational mesh, so
+      LMSL is matched to the forecast nodes by position.
+
+    Two loading methods are available for the operational model:
 
     * Byte-range reads (fast). Used only if the water level variable
       (zeta) is stored uncompressed and unfiltered in the source file,
@@ -116,29 +168,43 @@ def load_forecast_ds(init_datetime: datetime.datetime,
         forecast file's mesh is fingerprinted (sizes, sampled node
         coordinates and boundary arrays), so a different STOFS mesh is
         never mistaken for a cached one; each mesh gets its own entry.
+    model
+        Which forecast model to use: 'operational' or 'baroclinic'.
 
     Returns
     -------
     xarray dataset containing forecast data on original model mesh.
 
     """
+    bucket, key = forecast_location(init_datetime, model)
+    spec = STOFS_MODELS[model]
+    logger.info(f"Forecast model: {spec['label']}")
+    store = _s3_store(bucket)
+
+    if spec['format'] == 'netcdf3':
+        logger.info('Opening data file...')
+        try:
+            src = _NC3Source(store, bucket, key)
+        except FileNotFoundError:
+            raise FileNotFoundError(
+                f"No {model} forecast for {init_datetime:%Y-%m-%d %HZ}: "
+                f"s3://{bucket}/{key} does not exist.") from None
+        logger.info('Finished opening data file.')
+        layout = src.layout('zeta')
+        if isinstance(layout, str):
+            raise ValueError(f'Cannot read the {model} forecast file: {layout}')
+        logger.info('Forecast water levels are stored uncompressed (NetCDF-3): '
+                    'using byte-range loading.')
+        return _load_forecast_byte_ranges(
+            store, src, layout, bbox, convert_to_local_msl,
+            _mesh_cache_root(mesh_cache), spec
+        )
+
     # Open global dataset (metadata only) as a virtual zarr store.
-    yyyymmdd = init_datetime.strftime('%Y%m%d')
-    hh = init_datetime.strftime('%H')
-    subdir = f'stofs_2d_glo.{yyyymmdd}'
-    filename = f'stofs_2d_glo.t{hh}z.fields.cwl.nc'
-    #
-    store = S3Store(
-        bucket=STOFS_BUCKET,
-        region="us-east-1",
-        skip_signature=True,
-        client_options={"timeout": "300s", "connect_timeout":"60s"},
-        retry_config={"max_attempts": 5}
-    )
-    registry = ObjectStoreRegistry({f"s3://{STOFS_BUCKET}": store})
+    registry = ObjectStoreRegistry({f"s3://{bucket}": store})
     parser = HDFParser()
     manifest_store = parser(
-        url=f"s3://{STOFS_BUCKET}/{subdir}/{filename}",
+        url=f"s3://{bucket}/{key}",
         registry=registry
     )
     logger.info('Opening data file...')
@@ -165,8 +231,8 @@ def load_forecast_ds(init_datetime: datetime.datetime,
                         'using byte-range loading.')
             try:
                 return _load_forecast_byte_ranges(
-                    store, ds, vds, layout, bbox, convert_to_local_msl,
-                    _mesh_cache_root(mesh_cache)
+                    store, _HDFSource(ds, vds), layout, bbox, convert_to_local_msl,
+                    _mesh_cache_root(mesh_cache), spec
                 )
             except Exception as e:
                 logger.warning(f'Byte-range loading failed ({e!r}). '
@@ -338,19 +404,248 @@ def _run_coroutine(coro):
         return pool.submit(asyncio.run, coro).result()
 
 
-def _load_forecast_byte_ranges(store, ds: xarray.Dataset, vds, layout: dict,
+# ---------------------------------------------------------------------------
+# Forecast file sources
+#
+# The byte-range loader, mesh cache and triangle code read the forecast file
+# through one small interface, so they work the same for the operational
+# NetCDF-4 (HDF5) files and the baroclinic NetCDF-3 files:
+#   sizes          dict of dimension sizes
+#   layout(var)    raw byte layout dict (see _raw_chunk_layout), or a reason string
+#   values(var)    the whole variable as a numpy array
+#   has(var)       whether the variable exists
+#   var_attrs(var), attrs, times
+# ---------------------------------------------------------------------------
+
+class _HDFSource:
+    """A NetCDF-4/HDF5 forecast file opened through VirtualiZarr."""
+
+    def __init__(self, ds: xarray.Dataset, vds):
+        self.ds, self.vds = ds, vds
+        self.sizes = {d: int(n) for d, n in ds.sizes.items()}
+        self.attrs = dict(ds.attrs)
+
+    def layout(self, var):
+        return _raw_chunk_layout(self.vds, var)
+
+    def values(self, var):
+        return self.ds[var].values
+
+    def has(self, var):
+        return var in self.ds.variables
+
+    def var_attrs(self, var):
+        return dict(self.ds[var].attrs)
+
+    @property
+    def times(self):
+        return self.ds['time'].values
+
+
+_NC3_TYPES = {1: 'i1', 2: 'S1', 3: 'i2', 4: 'i4', 5: 'f4', 6: 'f8'}
+
+
+def _parse_nc3_header(buf: bytes) -> dict:
+    """Parse a NetCDF-3 (classic or 64-bit offset) header.
+
+    Raises IndexError/struct.error if buf is too short to hold the header.
+    """
+    if buf[:3] != b'CDF' or buf[3] not in (1, 2):
+        raise ValueError('not a NetCDF-3 file')
+    version = buf[3]
+    pos = 4
+
+    def u32():
+        nonlocal pos
+        v = struct.unpack_from('>I', buf, pos)[0]
+        pos += 4
+        return v
+
+    def offset():
+        nonlocal pos
+        fmt, n = ('>Q', 8) if version == 2 else ('>I', 4)
+        v = struct.unpack_from(fmt, buf, pos)[0]
+        pos += n
+        return v
+
+    def name():
+        nonlocal pos
+        n = u32()
+        s = buf[pos:pos + n].decode()
+        pos += (n + 3) // 4 * 4
+        return s
+
+    def attrs():
+        nonlocal pos
+        u32()  # NC_ATTRIBUTE tag (or ABSENT)
+        out = {}
+        for _ in range(u32()):
+            k = name()
+            t, count = u32(), u32()
+            dt = numpy.dtype('>' + _NC3_TYPES[t])
+            raw = buf[pos:pos + count * dt.itemsize]
+            if len(raw) < count * dt.itemsize:
+                raise IndexError('header truncated')
+            pos += (count * dt.itemsize + 3) // 4 * 4
+            if t == 2:
+                out[k] = raw.decode(errors='replace').rstrip('\x00')
+            else:
+                vals = numpy.frombuffer(raw, dtype=dt).tolist()
+                out[k] = vals[0] if count == 1 else vals
+        return out
+
+    numrecs = u32()
+    u32()  # NC_DIMENSION tag
+    dims = [(name(), u32()) for _ in range(u32())]
+    gatts = attrs()
+    u32()  # NC_VARIABLE tag
+    variables = {}
+    for _ in range(u32()):
+        n = name()
+        ids = [u32() for _ in range(u32())]
+        a = attrs()
+        t = u32()
+        vsize = u32()
+        begin = offset()
+        variables[n] = {'dims': [dims[i][0] for i in ids], 'shape': [dims[i][1] for i in ids],
+                        'dtype': numpy.dtype('>' + _NC3_TYPES[t]), 'vsize': vsize,
+                        'begin': begin, 'attrs': a}
+    return {'numrecs': numrecs, 'dims': dict(dims), 'attrs': gatts,
+            'vars': variables, 'header_bytes': pos}
+
+
+class _NC3Source:
+    """A NetCDF-3 forecast file on S3, read with byte ranges only.
+
+    NetCDF-3 stores every variable uncompressed at offsets given in the
+    header. Record variables (those with the unlimited 'time' dimension)
+    are interleaved: record r of a variable starts at begin + r * recsize.
+    """
+
+    def __init__(self, store, bucket: str, key: str):
+        self.store, self.bucket, self.key = store, bucket, key
+        try:
+            size = obstore.head(store, key)['size']
+        except FileNotFoundError:
+            raise
+        except Exception as e:
+            if 'not found' in str(e).lower() or '404' in str(e):
+                raise FileNotFoundError(key) from e
+            raise
+        n = 1 << 16
+        while True:
+            buf = bytes(obstore.get_range(store, key, start=0, end=min(n, size)))
+            try:
+                h = _parse_nc3_header(buf)
+                break
+            except (IndexError, struct.error):
+                if n >= size:
+                    raise ValueError('could not read the NetCDF-3 header')
+                n *= 8
+        self.header = h
+        rec_vars = [v for v in h['vars'].values() if v['dims'] and v['dims'][0] == self._unlimited(h)]
+        self.recsize = sum(v['vsize'] for v in rec_vars)
+        if len(rec_vars) == 1:
+            # Single record variable: no padding between records.
+            self.recsize = int(numpy.prod(rec_vars[0]['shape'][1:] or [1])) * rec_vars[0]['dtype'].itemsize
+        numrecs = h['numrecs']
+        if rec_vars:
+            first = min(v['begin'] for v in rec_vars)
+            complete = (size - first) // self.recsize if self.recsize else 0
+            if numrecs == 0xFFFFFFFF or numrecs > complete:
+                # Streaming header, or a file still being written: use the
+                # records actually present.
+                numrecs = int(complete)
+        self.numrecs = numrecs
+        self.sizes = {d: (numrecs if d == self._unlimited(h) else n) for d, n in h['dims'].items()}
+        self.attrs = dict(h['attrs'])
+        self.url = f's3://{bucket}/{key}'
+        self._times = None
+
+    @staticmethod
+    def _unlimited(h):
+        for d, n in h['dims'].items():
+            if n == 0:
+                return d
+        return None
+
+    def has(self, var):
+        return var in self.header['vars']
+
+    def var_attrs(self, var):
+        return dict(self.header['vars'][var]['attrs'])
+
+    def _fill(self, var):
+        a = self.header['vars'][var]['attrs']
+        return a.get('_FillValue', self.attrs.get('_FillValue'))
+
+    def layout(self, var):
+        if var not in self.header['vars']:
+            return f'variable {var} not found'
+        v = self.header['vars'][var]
+        dt = v['dtype']
+        if v['dims'] and v['dims'][0] == self._unlimited(self.header):
+            shape = (self.numrecs, *v['shape'][1:])
+            chunk_shape = (1, *v['shape'][1:])
+            chunks = {(r,) + (0,) * (len(shape) - 1): (self.url, v['begin'] + r * self.recsize)
+                      for r in range(self.numrecs)}
+        else:
+            shape = tuple(v['shape'])
+            chunk_shape = shape
+            chunks = {(0,) * len(shape): (self.url, v['begin'])}
+        return {'var': var, 'dtype': dt, 'shape': shape, 'chunk_shape': chunk_shape,
+                'chunks': chunks, 'fill_value': self._fill(var)}
+
+    def values(self, var, piece: int = 16 << 20):
+        """Whole (non-record) variable, fetched as parallel 16 MB ranges."""
+        L = self.layout(var)
+        if len(L['chunks']) != 1:
+            raise ValueError(f'{var} is a record variable; read it with byte ranges')
+        (_, begin), = L['chunks'].values()
+        nbytes = int(numpy.prod(L['shape'])) * L['dtype'].itemsize
+        starts = list(range(begin, begin + nbytes, piece))
+        ends = [min(s + piece, begin + nbytes) for s in starts]
+        bufs = obstore.get_ranges(self.store, self.key, starts=starts, ends=ends)
+        raw = b''.join(bytes(b) for b in bufs)
+        return numpy.frombuffer(raw, dtype=L['dtype']).reshape(L['shape']).astype(L['dtype'].newbyteorder('='))
+
+    @property
+    def times(self):
+        if self._times is None:
+            L = self.layout('time')
+            offs = [L['chunks'][(r,)][1] for r in range(self.numrecs)]
+            bufs = obstore.get_ranges(self.store, self.key, starts=offs,
+                                      ends=[o + L['dtype'].itemsize for o in offs])
+            vals = numpy.array([numpy.frombuffer(bytes(b), dtype=L['dtype'])[0] for b in bufs])
+            units = self.var_attrs('time').get('units', '')
+            unit, _, base = units.partition(' since ')
+            step = {'second': 's', 'minute': 'min', 'hour': 'h', 'day': 'D'}.get(unit.strip().rstrip('s'))
+            if step is None or not base.strip():
+                raise ValueError(f'unsupported time units {units!r}')
+            times = pandas.Timestamp(base.strip()) + pandas.to_timedelta(vals, unit=step)
+            self._times = times.values.astype('datetime64[ns]')
+        return self._times
+
+
+def _load_forecast_byte_ranges(store, src, layout: dict,
                                bbox: shapely.box,
                                convert_to_local_msl: bool,
-                               cache_root: pathlib.Path | None = None) -> xarray.Dataset:
-    """Load zeta for nodes in bbox via byte-range reads (see load_forecast_ds)."""
-    x, y, cache_entry, from_cache = _get_mesh_coords(store, ds, vds, cache_root)
+                               cache_root: pathlib.Path | None = None,
+                               spec: dict | None = None) -> xarray.Dataset:
+    """Load zeta for nodes in bbox via byte-range reads (see load_forecast_ds).
+
+    src is a _HDFSource or _NC3Source; spec is the STOFS_MODELS entry
+    (gives the LMSL file and how to match it to the forecast nodes).
+    """
+    spec = spec or STOFS_MODELS['operational']
+    x, y, cache_entry, from_cache = _get_mesh_coords(store, src, cache_root)
     node_idx = _nodes_in_box(x, y, bbox)
-    if from_cache and not _cached_nodes_match(store, vds, node_idx, x, y):
+    if from_cache and not _cached_nodes_match(store, src, node_idx, x, y):
         # The fingerprint matched but the nodes we need differ: the cache
         # entry is wrong for this mesh. Download and replace it.
         logger.warning('Cached mesh coordinates differ from the forecast file at '
                        'the nodes in the box: downloading and replacing the cache entry.')
-        x, y, cache_entry = _refresh_mesh_cache(ds, cache_entry)
+        x, y, cache_entry = _refresh_mesh_cache(src, cache_entry)
         node_idx = _nodes_in_box(x, y, bbox)
     logger.info(f'{len(node_idx)} mesh nodes inside the box.')
 
@@ -364,21 +659,22 @@ def _load_forecast_byte_ranges(store, ds: xarray.Dataset, vds, layout: dict,
     logger.info('Finished loading water levels.')
 
     subset_ds = xarray.Dataset(
-        {'zeta': (('time', 'node'), zeta, ds['zeta'].attrs)},
-        coords={'time': ds['time'].values,
+        {'zeta': (('time', 'node'), zeta, src.var_attrs('zeta'))},
+        coords={'time': src.times,
                 'x': ('node', x[node_idx]),
                 'y': ('node', y[node_idx])},
     )
 
     if convert_to_local_msl:
-        lmsl = _get_lmsl_for_nodes(node_idx, x, y, cache_entry)
+        lmsl = _get_lmsl_for_nodes(node_idx, x, y, cache_entry,
+                                   lmsl_path=spec['lmsl'], match=spec['lmsl_match'])
         logger.info('Subtracting LMSL...')
         subset_ds['zeta'] = subset_ds['zeta'] - xarray.DataArray(lmsl, dims=['node'])
 
     # Mesh triangles inside the box, for the results viewer's mesh view.
     # Stored as extra variables that predict.py removes before processing.
     try:
-        tri = _triangles_in_box(store, ds, vds, node_idx, cache_entry)
+        tri = _triangles_in_box(store, src, node_idx, cache_entry)
         if tri is not None:
             subset_ds['mesh_tri'] = (('mesh_face', 'corner'), tri)
     except Exception as e:
@@ -389,7 +685,7 @@ def _load_forecast_byte_ranges(store, ds: xarray.Dataset, vds, layout: dict,
     return subset_ds.rename({'x':'lon', 'y':'lat'})
 
 
-def _triangles_in_box(store, ds: xarray.Dataset, vds, node_idx: numpy.ndarray,
+def _triangles_in_box(store, src, node_idx: numpy.ndarray,
                       cache_entry: pathlib.Path | None) -> numpy.ndarray | None:
     """Mesh triangles with all three corners among node_idx, as local indices.
 
@@ -400,9 +696,9 @@ def _triangles_in_box(store, ds: xarray.Dataset, vds, node_idx: numpy.ndarray,
     if cache_entry is None:
         logger.info('Mesh cache disabled: mesh triangles not loaded.')
         return None
-    n_node = int(ds.sizes['node'])
+    n_node = int(src.sizes['node'])
     path = cache_entry / 'element.npy'
-    layout = _raw_chunk_layout(vds, 'element')
+    layout = src.layout('element')
     elements = None
     if path.exists():
         elements = numpy.load(path, mmap_mode='r')
@@ -418,8 +714,9 @@ def _triangles_in_box(store, ds: xarray.Dataset, vds, node_idx: numpy.ndarray,
             elements = None
     if elements is None:
         logger.info('Downloading mesh triangles once for the mesh cache (~300 MB)...')
-        start = int(ds['element'].attrs.get('start_index', 1))
-        elements = (ds['element'].values - start).astype('int32')
+        start = src.var_attrs('element').get('start_index', 1)
+        start = int(start[0] if isinstance(start, (list, tuple, numpy.ndarray)) else start)
+        elements = (src.values('element') - start).astype('int32')
         _save_cache_files(cache_entry, {'element.npy': elements}, 'element.json',
                           {'start_index_removed': start, 'shape': list(elements.shape),
                            'created': datetime.datetime.now(datetime.timezone.utc).isoformat()})
@@ -483,17 +780,17 @@ def _nodes_in_box(x: numpy.ndarray, y: numpy.ndarray, bbox: shapely.box) -> nump
     return node_idx
 
 
-def _cached_nodes_match(store, vds, node_idx, x, y) -> bool:
+def _cached_nodes_match(store, src, node_idx, x, y) -> bool:
     """Check cached x, y against the forecast file at exactly these nodes."""
     for var, cached in (('x', x), ('y', y)):
-        actual = _read_1d_nodes(store, _raw_chunk_layout(vds, var), node_idx)
+        actual = _read_1d_nodes(store, src.layout(var), node_idx)
         if not numpy.array_equal(actual, cached[node_idx]):
             return False
     logger.info(f'Cached coordinates verified at all {len(node_idx)} nodes in the box.')
     return True
 
 
-def mesh_fingerprint(store, ds: xarray.Dataset, vds,
+def mesh_fingerprint(store, src,
                      n_blocks: int = MESH_FINGERPRINT_BLOCKS,
                      block_size: int = MESH_FINGERPRINT_BLOCK_SIZE) -> tuple[str, dict]:
     """Fingerprint the mesh of a forecast file without downloading all of it.
@@ -509,10 +806,8 @@ def mesh_fingerprint(store, ds: xarray.Dataset, vds,
     ----------
     store
         obstore store for the forecast bucket.
-    ds
-        The forecast dataset (opened lazily).
-    vds
-        Virtual dataset for the forecast file (holds the chunk manifests).
+    src
+        The forecast file (_HDFSource or _NC3Source).
     n_blocks, block_size
         How many blocks of nodes to sample, and how many nodes per block.
 
@@ -527,8 +822,8 @@ def mesh_fingerprint(store, ds: xarray.Dataset, vds,
     cheaply); the caller then skips the cache.
 
     """
-    sizes = {d: int(ds.sizes[d]) for d in ('node', 'nfaces', 'nvertex', 'nbou', 'nvel')
-             if d in ds.sizes}
+    sizes = {d: int(src.sizes[d]) for d in ('node', 'nfaces', 'nvertex', 'nbou', 'nvel')
+             if d in src.sizes}
     h = hashlib.sha256(json.dumps(sizes, sort_keys=True).encode())
     n_node = sizes['node']
     block_size = min(block_size, n_node)
@@ -536,7 +831,7 @@ def mesh_fingerprint(store, ds: xarray.Dataset, vds,
     idx = numpy.unique((starts[:, None] + numpy.arange(block_size)[None, :]).ravel())
     samples = {'idx': idx}
     for var in ('x', 'y'):
-        layout = _raw_chunk_layout(vds, var)
+        layout = src.layout(var)
         if isinstance(layout, str):
             raise ValueError(f'cannot sample mesh coordinates ({layout})')
         if len(layout['shape']) != 1 or layout['shape'][0] != n_node:
@@ -544,9 +839,9 @@ def mesh_fingerprint(store, ds: xarray.Dataset, vds,
         samples[var] = _read_1d_nodes(store, layout, idx)
         h.update(samples[var].astype('<f8').tobytes())
     for var in ('nvell', 'ibtype', 'nbvv'):
-        if var in ds.variables:
+        if src.has(var):
             h.update(var.encode())
-            h.update(numpy.ascontiguousarray(ds[var].values).astype('<i8').tobytes())
+            h.update(numpy.ascontiguousarray(src.values(var)).astype('<i8').tobytes())
     return h.hexdigest()[:16], samples
 
 
@@ -563,7 +858,7 @@ def _read_1d_nodes(store, layout: dict, node_idx: numpy.ndarray) -> numpy.ndarra
     return _read_nodes_byte_ranges(store, layout2d, node_idx, max_gap_nodes=1)[0].astype('float64')
 
 
-def _get_mesh_coords(store, ds: xarray.Dataset, vds,
+def _get_mesh_coords(store, src,
                      cache_root: pathlib.Path | None) -> tuple:
     """Get global node coordinates x, y, from the mesh cache if possible.
 
@@ -575,21 +870,21 @@ def _get_mesh_coords(store, ds: xarray.Dataset, vds,
     """
     def download():
         logger.info('Downloading mesh node coordinates...')
-        return ds['x'].values, ds['y'].values
+        return src.values('x'), src.values('y')
 
     if cache_root is None:
         logger.info('Mesh cache disabled.')
         x, y = download()
         return x, y, None, False
     try:
-        fingerprint, samples = mesh_fingerprint(store, ds, vds)
+        fingerprint, samples = mesh_fingerprint(store, src)
     except Exception as e:
         logger.info(f'Mesh cache not used: {e}')
         x, y = download()
         return x, y, None, False
 
     entry = cache_root / f'mesh_{fingerprint}'
-    n_node = int(ds.sizes['node'])
+    n_node = int(src.sizes['node'])
     idx = samples['idx']
     x_file, y_file = entry / 'x.npy', entry / 'y.npy'
     if x_file.exists() and y_file.exists():
@@ -620,9 +915,9 @@ def _get_mesh_coords(store, ds: xarray.Dataset, vds,
         _save_cache_files(entry, {'x.npy': x, 'y.npy': y}, 'mesh.json', {
             'fingerprint': fingerprint,
             'n_node': n_node,
-            'sizes': {d: int(ds.sizes[d]) for d in ds.sizes},
+            'sizes': {d: int(n) for d, n in src.sizes.items()},
             'created': datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            'description': ds.attrs.get('description', ''),
+            'description': str(src.attrs.get('description', src.attrs.get('rundes', ''))),
         })
     except Exception as e:
         logger.warning(f'Could not save mesh cache to {entry} ({e!r}): continuing without it.')
@@ -630,10 +925,10 @@ def _get_mesh_coords(store, ds: xarray.Dataset, vds,
     return x, y, entry, False
 
 
-def _refresh_mesh_cache(ds: xarray.Dataset, entry: pathlib.Path) -> tuple:
+def _refresh_mesh_cache(src, entry: pathlib.Path) -> tuple:
     """Re-download x, y and overwrite a cache entry (dropping its LMSL)."""
     logger.info('Downloading mesh node coordinates...')
-    x, y = ds['x'].values, ds['y'].values
+    x, y = src.values('x'), src.values('y')
     try:
         for name in ('lmsl.npy', 'lmsl.json'):
             (entry / name).unlink(missing_ok=True)
@@ -647,37 +942,88 @@ def _refresh_mesh_cache(ds: xarray.Dataset, entry: pathlib.Path) -> tuple:
 
 
 def _get_lmsl_for_nodes(node_idx: numpy.ndarray, x: numpy.ndarray, y: numpy.ndarray,
-                        cache_entry: pathlib.Path | None) -> numpy.ndarray:
+                        cache_entry: pathlib.Path | None,
+                        lmsl_path: str = LMSL_PATH,
+                        match: str = 'exact') -> numpy.ndarray:
     """LMSL values at the given nodes, from the mesh cache if possible.
 
+    lmsl_path is the bucket/key of the LMSL file. match says how its nodes
+    relate to the forecast mesh:
+
+    * 'exact': the same mesh, node for node. When the cache is (re)built,
+      the whole LMSL file's node coordinates are checked against the
+      forecast mesh.
+    * 'nearest': a different mesh. Each forecast node takes the value of
+      the nearest LMSL node (by great-circle distance) if it is within
+      LMSL_NEAREST_MAX_DIST_M; otherwise its LMSL is missing (NaN), and
+      the node is later dropped, like a dry node. Where the two meshes
+      share nodes, the match is exact.
+
     The cached LMSL is only used if it was made from the same LMSL file
-    (same path and S3 ETag) for this mesh. When the cache is (re)built,
-    the whole LMSL file's node coordinates are checked against the
-    forecast mesh.
+    (same path and S3 ETag) with the same matching for this mesh.
     """
     s3 = s3fs.S3FileSystem(anon=True)
     lmsl_file = cache_entry / 'lmsl.npy' if cache_entry is not None else None
     lmsl_meta = cache_entry / 'lmsl.json' if cache_entry is not None else None
+    dist_file = cache_entry / 'lmsl_dist.npy' if cache_entry is not None else None
+    want = {'path': lmsl_path, 'match': match}
+    if match == 'nearest':
+        want['max_dist_m'] = LMSL_NEAREST_MAX_DIST_M
     etag = None
     if cache_entry is not None:
         try:
-            etag = s3.info(f's3://{LMSL_PATH}').get('ETag')
+            etag = s3.info(f's3://{lmsl_path}').get('ETag')
         except Exception as e:
             logger.info(f'Could not check the LMSL file version ({e!r}): not using cached LMSL.')
         if etag and lmsl_file.exists() and lmsl_meta.exists():
             try:
                 meta = json.loads(lmsl_meta.read_text())
                 lmsl = numpy.load(lmsl_file, mmap_mode='r')
-                if (meta.get('path') == LMSL_PATH and meta.get('etag') == etag
-                        and len(lmsl) == len(x)):
+                # Caches made before 'match' existed are exact matches.
+                same = (meta.get('path') == lmsl_path and meta.get('etag') == etag
+                        and meta.get('match', 'exact') == match
+                        and meta.get('max_dist_m') == want.get('max_dist_m')
+                        and len(lmsl) == len(x))
+                if same and match == 'nearest' and not dist_file.exists():
+                    same = False
+                if same:
                     logger.info('Using cached LMSL.')
+                    if match == 'nearest':
+                        _log_lmsl_match(numpy.load(dist_file, mmap_mode='r')[node_idx], lmsl[node_idx])
                     return numpy.asarray(lmsl[node_idx])
-                logger.info('Cached LMSL is for a different LMSL file version: replacing it.')
+                logger.info('Cached LMSL is for a different LMSL file or matching: replacing it.')
             except Exception as e:
                 logger.warning(f'Could not read cached LMSL ({e!r}): replacing it.')
 
-    logger.info('Opening LMSL dataset...')
-    ds_lmsl = xarray.open_dataset(s3.open(f's3://{LMSL_PATH}', 'rb'))
+    logger.info(f'Opening LMSL dataset (s3://{lmsl_path})...')
+    ds_lmsl = xarray.open_dataset(s3.open(f's3://{lmsl_path}', 'rb'))
+
+    if match == 'nearest':
+        logger.info('Downloading the LMSL field and its node coordinates...')
+        lx = ds_lmsl['x'].values.astype('float64')
+        ly = ds_lmsl['y'].values.astype('float64')
+        lv = _lmsl_fill_to_nan(ds_lmsl['mean_sea_level'].values, ds_lmsl)
+        # Map every forecast node when caching (reused by later projects),
+        # otherwise only the nodes in the box.
+        targets = numpy.arange(len(x)) if (cache_entry is not None and etag) else node_idx
+        logger.info(f'Matching {len(targets)} forecast nodes to the nearest of '
+                    f'{len(lx)} LMSL nodes...')
+        tree = scipy.spatial.cKDTree(_unit_xyz(lx, ly) * 6371000.0)
+        dist, j = tree.query(_unit_xyz(x[targets], y[targets]) * 6371000.0, workers=-1)
+        vals = lv[j].astype('float32')
+        vals[dist > LMSL_NEAREST_MAX_DIST_M] = numpy.nan
+        dist = dist.astype('float32')
+        if cache_entry is not None and etag:
+            try:
+                _save_cache_files(cache_entry, {'lmsl.npy': vals, 'lmsl_dist.npy': dist}, 'lmsl.json',
+                                  dict(want, etag=etag, n_lmsl_nodes=int(len(lx)),
+                                       created=datetime.datetime.now(datetime.timezone.utc).isoformat()))
+            except Exception as e:
+                logger.warning(f'Could not save LMSL to the mesh cache ({e!r}).')
+            vals, dist = vals[node_idx], dist[node_idx]
+        _log_lmsl_match(dist, vals)
+        return vals
+
     if ds_lmsl.sizes['node'] != len(x):
         raise ValueError(
             f"LMSL file has {ds_lmsl.sizes['node']} nodes but the forecast mesh has "
@@ -689,11 +1035,11 @@ def _get_lmsl_for_nodes(node_idx: numpy.ndarray, x: numpy.ndarray, y: numpy.ndar
         lx, ly = ds_lmsl['x'].values, ds_lmsl['y'].values
         if not (numpy.allclose(lx, x) and numpy.allclose(ly, y)):
             raise ValueError('LMSL node coordinates differ from the forecast mesh.')
-        lmsl = ds_lmsl['mean_sea_level'].values
+        lmsl = _lmsl_fill_to_nan(ds_lmsl['mean_sea_level'].values, ds_lmsl)
         try:
             _save_cache_files(cache_entry, {'lmsl.npy': lmsl}, 'lmsl.json',
-                              {'path': LMSL_PATH, 'etag': etag,
-                               'created': datetime.datetime.now(datetime.timezone.utc).isoformat()})
+                              dict(want, etag=etag,
+                                   created=datetime.datetime.now(datetime.timezone.utc).isoformat()))
         except Exception as e:
             logger.warning(f'Could not save LMSL to the mesh cache ({e!r}).')
         return lmsl[node_idx]
@@ -703,7 +1049,44 @@ def _get_lmsl_for_nodes(node_idx: numpy.ndarray, x: numpy.ndarray, y: numpy.ndar
     if not (numpy.allclose(lmsl_sub['x'].values, x[node_idx]) and
             numpy.allclose(lmsl_sub['y'].values, y[node_idx])):
         raise ValueError('LMSL node coordinates differ from the forecast mesh.')
-    return lmsl_sub['mean_sea_level'].values
+    return _lmsl_fill_to_nan(lmsl_sub['mean_sea_level'].values, ds_lmsl)
+
+
+def _lmsl_fill_to_nan(values: numpy.ndarray, ds_lmsl: xarray.Dataset) -> numpy.ndarray:
+    """Missing (dry) LMSL values as NaN.
+
+    Some LMSL files mark missing values with a global _FillValue
+    attribute (e.g. -99999), which xarray does not apply to variables.
+    """
+    values = numpy.array(values, dtype='float32')
+    fill = ds_lmsl.attrs.get('_FillValue')
+    if fill is not None:
+        fill = float(numpy.ravel(fill)[0])
+        values[numpy.isclose(values, fill, rtol=1e-6)] = numpy.nan
+    values[values <= -9999.0] = numpy.nan
+    return values
+
+
+def _unit_xyz(lon: numpy.ndarray, lat: numpy.ndarray) -> numpy.ndarray:
+    """Points on the unit sphere, for nearest-node searches across the dateline."""
+    lo, la = numpy.deg2rad(lon), numpy.deg2rad(lat)
+    return numpy.column_stack([numpy.cos(la) * numpy.cos(lo), numpy.cos(la) * numpy.sin(lo), numpy.sin(la)])
+
+
+def _log_lmsl_match(dist: numpy.ndarray, vals: numpy.ndarray) -> None:
+    """Summarise how forecast nodes in the box were matched to LMSL nodes."""
+    dist = numpy.asarray(dist)
+    n = len(dist)
+    exact = int((dist < 1.0).sum())
+    near = int(((dist >= 1.0) & (dist <= LMSL_NEAREST_MAX_DIST_M)).sum())
+    far = n - exact - near
+    dry = int((numpy.isnan(vals) & (dist <= LMSL_NEAREST_MAX_DIST_M)).sum())
+    msg = (f'LMSL matched by position: {exact} of {n} nodes in the box sit on an LMSL node, '
+           f'{near} use the nearest one within {LMSL_NEAREST_MAX_DIST_M:.0f} m')
+    if near:
+        msg += f' (up to {float(dist[(dist >= 1.0) & (dist <= LMSL_NEAREST_MAX_DIST_M)].max()):.0f} m away)'
+    msg += f', {far} have none that close; {dry} matched nodes have no LMSL value (dry).'
+    logger.info(msg)
 
 
 def _save_cache_files(entry: pathlib.Path, arrays: dict, meta_name: str, meta: dict) -> None:

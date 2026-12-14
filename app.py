@@ -42,10 +42,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 REPO = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(REPO))
 from utils import hdms_to_dd  # noqa: E402  (same conversion predict.py uses)
+from models import STOFS_MODELS  # noqa: E402  (forecast buckets and file paths)
 VIEWER = REPO / 'viewer'
 DATA = REPO / 'data'
 RUNS = REPO / 'runs'
-STOFS_BUCKET_URL = 'https://noaa-gestofs-pds.s3.amazonaws.com'
 REQUIRED_COLUMNS = {'LINE', 'LAT1', 'LON1', 'LAT2', 'LON2', 'PHOTOS'}
 DATUMS = ['mllw', 'mlw', 'mhw', 'mhhw', 'bmhw']
 MAX_UPLOAD_BYTES = 2_000_000
@@ -65,7 +65,7 @@ STAGES = [
 
 _runs_lock = threading.Lock()
 _procs = {}            # run id -> subprocess.Popen
-_forecast_cache = {'time': 0, 'value': None}
+_forecast_cache = {}   # model -> {'time': ..., 'value': ...}
 
 
 # --------------------------------------------------------------------- helpers
@@ -120,18 +120,22 @@ def default_project(filename: str) -> str:
     return re.sub(r'[^A-Za-z0-9_-]+', '_', pathlib.Path(filename).stem) or 'project'
 
 
-def list_forecasts(days: int = 4) -> dict:
-    """STOFS-2D-Global forecast cycles available on NOAA's S3, newest first."""
-    if _forecast_cache['value'] and time.time() - _forecast_cache['time'] < 600:
-        return _forecast_cache['value']
+def list_forecasts(model: str = 'operational', days: int = 4) -> dict:
+    """Forecast cycles of a STOFS model available on NOAA's S3, newest first."""
+    if model not in STOFS_MODELS:
+        return {'forecasts': [], 'error': f'Unknown model {model!r}.'}
+    cached = _forecast_cache.get(model)
+    if cached and time.time() - cached['time'] < 600:
+        return cached['value']
+    spec = STOFS_MODELS[model]
+    bucket_url = f"https://{spec['bucket']}.s3.amazonaws.com"
     today = datetime.datetime.now(datetime.timezone.utc).date()
     cycles = [(today - datetime.timedelta(days=d), hh) for d in range(days) for hh in (18, 12, 6, 0)]
 
     def exists(cycle):
         date, hh = cycle
-        ymd = date.strftime('%Y%m%d')
-        key = f'stofs_2d_glo.{ymd}/stofs_2d_glo.t{hh:02d}z.fields.cwl.nc'
-        url = f'{STOFS_BUCKET_URL}/?list-type=2&max-keys=1&prefix={urllib.parse.quote(key)}'
+        key = spec['key'].format(ymd=date.strftime('%Y%m%d'), hh=f'{hh:02d}')
+        url = f'{bucket_url}/?list-type=2&max-keys=1&prefix={urllib.parse.quote(key)}'
         with urllib.request.urlopen(url, timeout=15) as r:
             return f'<Key>{key}</Key>' in r.read().decode()
 
@@ -142,7 +146,7 @@ def list_forecasts(days: int = 4) -> dict:
         return {'forecasts': [], 'error': f"Could not reach NOAA's forecast archive ({e}). Check the internet connection."}
     value = {'forecasts': [f'{d.isoformat()}T{hh:02d}:00' for (d, hh), ok in zip(cycles, found) if ok],
              'error': None}
-    _forecast_cache.update(time=time.time(), value=value)
+    _forecast_cache[model] = {'time': time.time(), 'value': value}
     return value
 
 
@@ -222,6 +226,9 @@ def start_run(req: dict) -> dict:
         datums = [d for d in req.get('datums', []) if d in DATUMS]
         if not datums:
             raise ValueError('Choose at least one datum.')
+        model = req.get('model') or 'operational'
+        if model not in STOFS_MODELS:
+            raise ValueError('Choose a forecast model.')
         min_sun = float(req.get('min_sun', 25))
         nth = int(req.get('every_nth_point', 1))
         tz = str(req.get('time_zone') or 'UTC')
@@ -234,10 +241,10 @@ def start_run(req: dict) -> dict:
 
         cmd = [sys.executable, str(REPO / 'predict.py'), project, str(lines_path), forecast,
                '-d', *datums, '-o', str(d / 'output'), '-e', str(min_sun),
-               '-z', tz, '-n', str(nth), '-l', 'INFO']
+               '-z', tz, '-n', str(nth), '-m', model, '-l', 'INFO']
         info = {
             'id': run_id, 'status': 'running', 'project': project, 'lines_file': name,
-            'forecast': forecast, 'datums': datums, 'min_sun': min_sun,
+            'forecast': forecast, 'model': model, 'datums': datums, 'min_sun': min_sun,
             'every_nth_point': nth, 'time_zone': tz,
             'started': datetime.datetime.now(datetime.timezone.utc).isoformat(timespec='seconds'),
             'finished': None, 'gui': None, 'error': None,
@@ -322,7 +329,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlparse(self.path).path
         try:
             if path == '/api/info':
-                return self.send_json({'app': True, 'datums': DATUMS})
+                return self.send_json({'app': True, 'datums': DATUMS,
+                                       'models': [{'id': k, 'label': v['short']} for k, v in STOFS_MODELS.items()]})
             if path == '/api/linefiles':
                 return self.send_json({'files': list_line_files()})
             m = re.fullmatch(r'/api/linefiles/([^/]+)', path)
@@ -332,7 +340,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.send_json({'error': 'not found'}, HTTPStatus.NOT_FOUND)
                 return self.send_json(lines_geometry(src.read_text(errors='replace')))
             if path == '/api/forecasts':
-                return self.send_json(list_forecasts())
+                q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                return self.send_json(list_forecasts((q.get('model') or ['operational'])[0]))
             if path == '/api/runs':
                 return self.send_json({'runs': list_runs()})
             m = re.fullmatch(r'/api/runs/([^/]+)', path)

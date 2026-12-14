@@ -52,7 +52,8 @@ def main(
     min_solar_elevation: float,
     output_time_zone: str,
     every_nth_point: int,
-    mesh_cache: bool | str | pathlib.Path = True
+    mesh_cache: bool | str | pathlib.Path = True,
+    model: str = 'operational'
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Run NGS flight planning data processing on STOFS forecast data.
 
@@ -90,6 +91,13 @@ def main(
         Where to cache STOFS mesh coordinates and LMSL between runs:
         True for the default location, a directory path, or False to
         disable. See mesh_handling.load_forecast_ds.
+    model
+        Forecast model: 'operational' (the operational, barotropic
+        STOFS-2D-Global; default) or 'baroclinic' (the baroclinic
+        STOFS-2D-Global shadow run). Output file names for the baroclinic
+        model end the project part with '_baroclinic', e.g.
+        AL2401_baroclinic_mllw_mhw_20261214T00.lines.txt, so they do not
+        overwrite operational results.
 
     Returns
     -------
@@ -102,6 +110,7 @@ def main(
     logger.info(f'Processing data for project {project_name}')
     logger.info(f'Flight lines file: {lines_file}')
     logger.info(f"Forecast data used from {init_datetime.strftime('%Y-%m-%d %HUTC')} model run")
+    logger.info(f"Forecast model: {model}")
     logger.info(f"Datums requested: {', '.join(datums)}")
     if output_time_zone not in pytz.all_timezones:
         logger.warning('Specified output_time_zone not available in pytz: defaulting to UTC.')
@@ -121,7 +130,8 @@ def main(
     logger.info('Loading forecast subset...')
     bbox = mesh_handling.get_box(df_lines)    
     ds_mesh = mesh_handling.load_forecast_ds(
-        init_datetime, bbox, convert_to_local_msl=True, mesh_cache=mesh_cache
+        init_datetime, bbox, convert_to_local_msl=True, mesh_cache=mesh_cache,
+        model=model
     )
     logger.info('Finished loading forecast subset.')
     # Mesh triangles (for the results viewer's mesh view) travel with the
@@ -245,24 +255,28 @@ def main(
     logger.debug(df_point_windows)
     
     logger.info('Writing outputs...')
+    # Baroclinic results get their own file names, so they don't overwrite
+    # operational results for the same project, datums and cycle.
+    file_name = project_name if model == 'operational' else f'{project_name}_{model}'
     outputs.output_all_prediction(df_lines, df_line_windows, 
                                   df_points, df_point_windows, 
-                                  project_name, datums, init_datetime,
+                                  file_name, datums, init_datetime,
                                   save_dir, notes=notes)
     # Data file for the results viewer (viewer/index.html). A failure here
     # must not lose the main outputs, which are already written.
     try:
         outputs.gui_json_prediction(
             df_lines, df_points, ds_points_model_timeseries,
-            df_line_windows, df_point_windows, project_name, datums,
+            df_line_windows, df_point_windows, file_name, datums,
             init_datetime, bbox, min_solar_elevation, every_nth_point,
-            output_time_zone, notes, save_dir
+            output_time_zone, notes, save_dir,
+            model=model, model_label=mesh_handling.STOFS_MODELS[model]['label']
         )
     except Exception as e:
         logger.error(f'Could not write results viewer data: {e}', exc_info=True)
     try:
-        outputs.mesh_levels_prediction(ds_mesh_levels, mesh_tri, datums, project_name,
-                                       init_datetime, save_dir)
+        outputs.mesh_levels_prediction(ds_mesh_levels, mesh_tri, datums, file_name,
+                                       init_datetime, save_dir, model=model)
     except Exception as e:
         logger.error(f'Could not write mesh water levels for the viewer: {e}', exc_info=True)
     return df_point_windows, df_line_windows
@@ -296,6 +310,9 @@ def ngs_arg_parser():
                         help="Directory for caching STOFS mesh coordinates and LMSL between runs (default: $NGS_MESH_CACHE_DIR, or ~/.cache/ngs-flight-planning/meshes). Each STOFS mesh is fingerprinted and cached separately.")
     parser.add_argument('--no-mesh-cache', action='store_true',
                         help="Do not read or write the mesh cache.")
+    parser.add_argument('-m', '--model', choices=list(mesh_handling.STOFS_MODELS),
+                        default='operational',
+                        help="Forecast model: 'operational' (operational, barotropic STOFS-2D-Global) or 'baroclinic' (baroclinic STOFS-2D-Global shadow run, on a different mesh). Baroclinic output file names include '_baroclinic'. (default: %(default)s)")
     parser.add_argument('-l', '--logging-level', type=str,
                         default='INFO',
                         help="Logging level passed to program logger ( one of ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'] default: %(default)s)")
@@ -317,5 +334,6 @@ if __name__ == '__main__':
         args.min_solar_elevation,
         args.output_time_zone,
         args.every_nth_point,
-        False if args.no_mesh_cache else (args.mesh_cache_dir or True)
+        False if args.no_mesh_cache else (args.mesh_cache_dir or True),
+        args.model
     )

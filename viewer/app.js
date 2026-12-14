@@ -131,7 +131,9 @@ function loadResults(data, { meshUrl = null } = {}) {
   computePlans();
 
   $('empty').hidden = true;
-  $('run-title').textContent = `${data.project} · forecast ${new Date(data.forecast_init).toISOString().slice(0, 13).replace('T', ' ')}Z`;
+  const baro = data.settings.model && data.settings.model !== 'operational' && !data.project.endsWith(data.settings.model);
+  $('run-title').textContent = `${data.project} · ${baro ? data.settings.model + ' ' : ''}forecast ${new Date(data.forecast_init).toISOString().slice(0, 13).replace('T', ' ')}Z`;
+  $('run-title').title = data.settings.model_label || '';
   if (APP.on) { $('tab-results').disabled = false; showTab('results'); }
   else { fitResults(0); renderAll(); }
 }
@@ -645,6 +647,8 @@ async function initApp() {
   document.querySelectorAll('#tabs button').forEach(b => b.addEventListener('click', () => !b.disabled && showTab(b.dataset.tab)));
   $('f-datums').innerHTML = info.datums.map(d => `<label><input type="checkbox" value="${d}" ${['mllw', 'mhw'].includes(d) ? 'checked' : ''}>
       ${d === 'bmhw' ? 'BMHW (at/below MHW)' : d.toUpperCase()}</label>`).join('');
+  if (info.models) $('f-model').innerHTML = info.models.map(m => `<option value="${m.id}">${esc(m.label)}</option>`).join('');
+  $('f-model').addEventListener('change', loadForecasts);
   $('f-lines').addEventListener('change', onLinesChange);
   $('f-upload').addEventListener('change', (e) => e.target.files[0] && useUpload(e.target.files[0]));
   $('run-form').addEventListener('submit', (e) => { e.preventDefault(); submitRun(); });
@@ -695,10 +699,14 @@ async function useUpload(file) {
 }
 async function loadForecasts() {
   const sel = $('f-forecast');
+  const model = $('f-model').value || 'operational';
+  sel.innerHTML = '<option value="">Checking NOAA for forecasts…</option>';
+  showFormError('');
   try {
-    const { forecasts, error } = await api('/api/forecasts');
+    const { forecasts, error } = await api(`/api/forecasts?model=${encodeURIComponent(model)}`);
+    if ($('f-model').value !== model) return;   // the choice changed while waiting
     if (error) throw new Error(error);
-    if (!forecasts.length) throw new Error('No recent forecasts found on NOAA\'s archive.');
+    if (!forecasts.length) throw new Error(`No ${$('f-model').selectedOptions[0].textContent} forecasts from the last four days found on NOAA's archive.`);
     sel.innerHTML = forecasts.map((f, i) => {
       const d = new Date(f + 'Z');
       return `<option value="${f}">${d.toUTCString().slice(0, 11)} ${f.slice(11, 13)}Z${i === 0 ? ' (latest)' : ''}</option>`;
@@ -715,7 +723,7 @@ async function submitRun() {
   const lines = $('f-lines').value;
   if (lines === '__upload__' && !APP.upload) return showFormError('Choose a flight-lines file to upload.');
   const body = {
-    project: $('f-project').value.trim(), forecast: $('f-forecast').value,
+    project: $('f-project').value.trim(), forecast: $('f-forecast').value, model: $('f-model').value,
     datums: [...document.querySelectorAll('#f-datums input:checked')].map(c => c.value),
     min_sun: +$('f-sun').value, every_nth_point: +$('f-nth').value, time_zone: $('f-tz').value,
     ...(lines === '__upload__' ? { upload_text: APP.upload.text, upload_name: APP.upload.name } : { lines_file: lines }),
@@ -745,7 +753,7 @@ function watchRun(id) {
 }
 function renderProgress(r) {
   APP.last = r;
-  $('prog-title').textContent = `${r.project} · ${r.forecast.replace('T', ' ').slice(0, 13)}Z`;
+  $('prog-title').textContent = `${r.project} · ${r.model && r.model !== 'operational' ? r.model + ' ' : ''}${r.forecast.replace('T', ' ').slice(0, 13)}Z`;
   $('prog-stages').innerHTML = r.stages.map((s, i) => {
     const cls = r.status === 'done' || i < r.stage ? 'done' : (i === r.stage && r.status === 'running' ? 'current' : 'todo');
     return `<li class="${cls}">${esc(s)}</li>`;
@@ -772,7 +780,7 @@ async function refreshRuns() {
   ul.innerHTML = runs.map(r => {
     const when = new Date(r.started).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
     return `<li data-id="${esc(r.id)}"><b>${esc(r.project)}</b><span class="badge ${r.status}">${r.status}</span><br>
-      <span class="muted">forecast ${esc(r.forecast.replace('T', ' ').slice(0, 13))}Z · ${r.datums.map(d => d.toUpperCase()).join(', ')} · run ${when}</span></li>`;
+      <span class="muted">${r.model && r.model !== 'operational' ? esc(r.model) + ' ' : ''}forecast ${esc(r.forecast.replace('T', ' ').slice(0, 13))}Z · ${r.datums.map(d => d.toUpperCase()).join(', ')} · run ${when}</span></li>`;
   }).join('');
   ul.querySelectorAll('li[data-id]').forEach(li => li.addEventListener('click', () => {
     const r = APP.runs.find(x => x.id === li.dataset.id);

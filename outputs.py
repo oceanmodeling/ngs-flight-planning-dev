@@ -1514,7 +1514,9 @@ def gui_json_prediction(
     every_nth_point: int,
     output_time_zone: str,
     notes: List[str] | None,
-    outdir: str | pathlib.Path
+    outdir: str | pathlib.Path,
+    model: str | None = None,
+    model_label: str | None = None
 ) -> pathlib.Path:
     """Write one JSON file with everything the results viewer needs.
 
@@ -1599,6 +1601,8 @@ def gui_json_prediction(
             'min_solar_elevation': float(min_solar_elevation),
             'every_nth_point': int(every_nth_point),
             'output_time_zone': output_time_zone,
+            'model': model or 'operational',
+            'model_label': model_label or '',
         },
         'bbox': [float(v) for v in bbox.bounds],
         'notes': list(notes or []),
@@ -1650,7 +1654,8 @@ def mesh_levels_prediction(
     datum_list: List[str],
     project_name: str,
     init_datetime: datetime.datetime,
-    outdir: str | pathlib.Path
+    outdir: str | pathlib.Path,
+    model: str | None = None
 ) -> pathlib.Path:
     """Write forecast water levels on the mesh, for the results viewer.
 
@@ -1727,7 +1732,7 @@ def mesh_levels_prediction(
         'format': 'ngs-flight-planning-mesh', 'version': 1, 'project': project_name,
         'nodes': n, 'triangles': int(len(triangles)), 'times': times, 'datums': datums,
         'units': 'cm', 'reference': 'LMSL', 'nodata': NODATA, 'triangulation': triangulation,
-        'offsets': offsets,
+        'model': model or 'operational', 'offsets': offsets,
     }
     hb = json.dumps(header).encode()
     hb += b' ' * ((-len(hb)) % 4)

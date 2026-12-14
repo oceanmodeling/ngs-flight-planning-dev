@@ -56,7 +56,8 @@ def main(
     min_solar_elevation: float,
     output_time_zone: str,
     water_level_units: str,
-    mesh_cache: bool | str | pathlib.Path = True
+    mesh_cache: bool | str | pathlib.Path = True,
+    model: str = 'operational'
 ) -> pd.DataFrame:
     """
     Main entry point for post-flight QC processing using STOFS forecast water levels.
@@ -88,6 +89,13 @@ def main(
         Where to cache STOFS mesh coordinates and LMSL between runs:
         True for the default location, a directory path, or False to
         disable. See mesh_handling.load_forecast_ds.
+    model
+        Forecast model: 'operational' (the operational, barotropic
+        STOFS-2D-Global; default) or 'baroclinic' (the baroclinic
+        STOFS-2D-Global shadow run). Output file names for the baroclinic
+        model end the project part with '_baroclinic', e.g.
+        AL2401_baroclinic_mllw_mhw_20261214T00.lines.txt, so they do not
+        overwrite operational results.
 
     Returns
     -------
@@ -122,14 +130,26 @@ def main(
         raise ValueError(f'qc_mode {qc_mode} not recognized.')
     
     # Calculate forecast initialization time.
-    init_datetime = inputs.get_forecast_init_time(df_images.datetime)
+    if model == 'operational':
+        init_datetime = inputs.get_forecast_init_time(df_images.datetime)
+    else:
+        # Other models may not run every 6 hours, and may start later than
+        # the cycle time, so use the latest cycle on S3 whose forecast
+        # covers the first image.
+        init_datetime = mesh_handling.latest_cycle_covering(
+            df_images.datetime.min(), model)
+        if init_datetime is None:
+            raise ValueError(f'No {model} forecast on S3 covers the first image time '
+                             f'({df_images.datetime.min()}).')
+    logger.info(f'Forecast model: {model}')
     logger.info(f'Forecast initialization time: {init_datetime.strftime("%Y-%m-%d %HZ")}')
 
     # Load and subset forecast and datum data.
     logger.info('Loading forecast subset...')
     bbox = mesh_handling.get_box(df_images)
     ds_mesh = mesh_handling.load_forecast_ds(
-        init_datetime, bbox, convert_to_local_msl=True, mesh_cache=mesh_cache
+        init_datetime, bbox, convert_to_local_msl=True, mesh_cache=mesh_cache,
+        model=model
     )
     logger.info('Finished loading forecast subset.')
     
@@ -271,7 +291,9 @@ def main(
     logger.debug(df_out)
 
     # Create output files.
-    outputs.output_all_qc(df_out, project_name, datums, water_level_units, init_datetime, save_dir)
+    # Baroclinic results get their own file names (see main's docstring).
+    file_name = project_name if model == 'operational' else f'{project_name}_{model}'
+    outputs.output_all_qc(df_out, file_name, datums, water_level_units, init_datetime, save_dir)
     #
     return df_out
 
@@ -305,6 +327,9 @@ def qc_arg_parser():
                         help="Directory for caching STOFS mesh coordinates and LMSL between runs (default: $NGS_MESH_CACHE_DIR, or ~/.cache/ngs-flight-planning/meshes). Each STOFS mesh is fingerprinted and cached separately.")
     parser.add_argument('--no-mesh-cache', action='store_true',
                         help="Do not read or write the mesh cache.")
+    parser.add_argument('-m', '--model', choices=list(mesh_handling.STOFS_MODELS),
+                        default='operational',
+                        help="Forecast model: 'operational' (operational, barotropic STOFS-2D-Global) or 'baroclinic' (baroclinic STOFS-2D-Global shadow run, on a different mesh). Baroclinic output file names include '_baroclinic'. (default: %(default)s)")
     parser.add_argument('-l', '--logging-level', type=str,
                         default='INFO',
                         help="Logging level passed to program logger ( one of ['DEBUG', 'INFO', 'WARNING', 'ERROR', 'CRITICAL'] default: %(default)s)")
@@ -327,5 +352,6 @@ if __name__ == '__main__':
         args.min_solar_elevation,
         args.output_time_zone,
         args.water_level_units,
-        False if args.no_mesh_cache else (args.mesh_cache_dir or True)
+        False if args.no_mesh_cache else (args.mesh_cache_dir or True),
+        args.model
     )
